@@ -974,6 +974,31 @@
       padding: 0 0.25rem;
     }
 
+    .sync-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 0.22rem 0.6rem;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+    }
+
+    .sync-pill.ok {
+      background: var(--emerald-soft);
+      color: #065f46;
+      border-color: #6ee7b7;
+    }
+
+    .sync-pill.warn {
+      background: var(--amber-soft);
+      color: #92400e;
+      border-color: #fcd34d;
+    }
+
     .note-list {
       display: flex;
       flex-direction: column;
@@ -2032,6 +2057,7 @@
               <input type="text" id="search-notes" placeholder="회차·개념·포인트 검색..." />
             </div>
             <div class="tool-actions">
+              <button type="button" class="btn btn-outline btn-sm" id="sync-repo-btn" title="저장소의 단골암기15선.json을 다시 확인해 불러옵니다">단골암기15선 동기화</button>
               <button type="button" class="btn btn-outline btn-sm" id="copy-all-notes-btn">양식 전체 복사</button>
               <button type="button" class="btn btn-outline btn-sm" id="mask-mode-btn">암기 테스트: OFF</button>
             </div>
@@ -2039,7 +2065,10 @@
 
           <div class="note-stats">
             <span id="note-count-text">총 0개의 오답노트</span>
-            <span id="mask-hint" style="display: none; color: var(--indigo); font-weight: 700;">카드의 가려진 영역을 클릭하면 정답과 개념이 보입니다.</span>
+            <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+              <span class="sync-pill" id="repo-sync-status">단골암기15선.json 확인 중...</span>
+              <span id="mask-hint" style="display: none; color: var(--indigo); font-weight: 700;">카드의 가려진 영역을 클릭하면 정답과 개념이 보입니다.</span>
+            </div>
           </div>
 
           <div class="note-list" id="note-list"></div>
@@ -2332,8 +2361,11 @@
       }
     });
 
-    // ===== 4. 오답노트 (지정 6항목 양식 반영 + 기존 localStorage 호환) =====
+    // ===== 4. 오답노트 (지정 6항목 양식 + 단골암기15선.json 자동 연동) =====
     const NOTES_KEY = 'safety_engineer_2027_notes';
+    const DISMISSED_REPO_KEY = 'safety_engineer_2027_dismissed_repo_ids';
+    const REPO_JSON_FILE = '단골암기15선.json';
+
     const SAMPLE_NOTES = [
       {
         id: 'sample-v2-1',
@@ -2345,7 +2377,7 @@
         correctAns: '3번',
         reason: '용어를 몰랐다',
         concept: '방폭 가스그룹 대표 가스는 ⅡA 프로판, ⅡB 에틸렌, ⅡC 수소이다.',
-        nextPoint: '에틸렌은 ⅡA가 아니라 ⅡB! 인증번호 접미사 X는 특정사용조건 표시. (이 예시 노트는 수정·삭제 가능)',
+        nextPoint: '에틸렌은 ⅡA가 아니라 ⅡB! 인증번호 접미사 X는 특정사용조건 표시. (단골암기15선.json 연동 시 자동 교체됩니다)',
         repeat: false,
         memorized: false
       },
@@ -2387,6 +2419,8 @@
     const filterReason = document.getElementById('filter-reason');
     const filterStatus = document.getElementById('filter-status');
     const searchNotes = document.getElementById('search-notes');
+    const syncRepoBtn = document.getElementById('sync-repo-btn');
+    const repoSyncStatus = document.getElementById('repo-sync-status');
     const maskModeBtn = document.getElementById('mask-mode-btn');
     const copyAllNotesBtn = document.getElementById('copy-all-notes-btn');
     const maskHint = document.getElementById('mask-hint');
@@ -2395,38 +2429,90 @@
 
     dateInput.value = formatTodayISO();
 
-    // 기존 버전 노트 데이터 자동 마이그레이션
-    function normalizeNote(raw) {
-      if (raw && 'concept' in raw) {
+    function getDismissedRepoIds() {
+      try {
+        return new Set(JSON.parse(localStorage.getItem(DISMISSED_REPO_KEY) || '[]'));
+      } catch {
+        return new Set();
+      }
+    }
+
+    function saveDismissedRepoIds(idSet) {
+      localStorage.setItem(DISMISSED_REPO_KEY, JSON.stringify(Array.from(idSet)));
+    }
+
+    // 다양한 JSON 구조({ notes: [...] }, [...], { items: [...] } 등)에서 배열 자동 추출
+    function extractNotesArray(parsed) {
+      if (Array.isArray(parsed)) return parsed;
+      if (parsed && typeof parsed === 'object') {
+        if (Array.isArray(parsed.notes)) return parsed.notes;
+        if (Array.isArray(parsed.items)) return parsed.items;
+        if (Array.isArray(parsed.data)) return parsed.data;
+        for (const val of Object.values(parsed)) {
+          if (Array.isArray(val)) return val;
+        }
+      }
+      return null;
+    }
+
+    function stableRepoId(raw, idx) {
+      if (raw && raw.id) return String(raw.id);
+      const seed = String(raw?.title || raw?.concept || raw?.question || raw?.문제 || idx).trim();
+      let hash = 0;
+      for (let i = 0; i < seed.length; i++) {
+        hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+      }
+      return `repo-15-${idx + 1}-${Math.abs(hash)}`;
+    }
+
+    // 새 6항목 양식 / 구버전(title·mnemonic·content) / 일반 JSON 모두 자동 변환
+    function normalizeNote(raw, idx = 0, fromRepo = false) {
+      if (!raw || typeof raw !== 'object') raw = {};
+      const resolvedId = fromRepo
+        ? stableRepoId(raw, idx)
+        : (raw.id ? String(raw.id) : `note-${Date.now()}-${idx}`);
+
+      if ('concept' in raw) {
         return {
-          id: raw.id || `note-${Date.now()}`,
+          id: resolvedId,
           date: raw.date || formatTodayISO(),
           category: raw.category || '1과목 (재해예방·교육)',
-          round: raw.round || '-',
-          num: raw.num || '-',
+          round: raw.round || (fromRepo ? '단골암기15선' : '-'),
+          num: raw.num || (fromRepo ? `${idx + 1}번` : '-'),
           myAns: raw.myAns || '-',
           correctAns: raw.correctAns || '-',
           reason: raw.reason || '용어를 몰랐다',
           concept: raw.concept || '',
           nextPoint: raw.nextPoint || '',
           repeat: Boolean(raw.repeat),
-          memorized: Boolean(raw.memorized)
+          memorized: Boolean(raw.memorized),
+          source: raw.source || (fromRepo ? 'repo' : 'local')
         };
       }
-      // 구버전(title/mnemonic/content) 호환 변환
+
+      // 구버전(title/mnemonic/content) 또는 한글 키 JSON 호환 변환
+      const titleText = raw.title || raw.question || raw.문제 || raw.키워드 || '';
+      const mnemonicText = raw.mnemonic || raw.tip || raw.두문자 || raw.암기팁 || '';
+      const contentText = raw.content || raw.answer || raw.해설 || raw.정답 || raw.내용 || '';
+      const rawDate = raw.date || raw.createdAt || '';
+      const cleanDate = (rawDate && rawDate !== '예시')
+        ? String(rawDate).replace(/\./g, '-')
+        : formatTodayISO();
+
       return {
-        id: raw.id || `note-${Date.now()}`,
-        date: (raw.createdAt && raw.createdAt !== '예시') ? raw.createdAt.replace(/\./g, '-') : formatTodayISO(),
-        category: raw.category || '1과목 (재해예방·교육)',
-        round: '기존 노트',
-        num: '-',
-        myAns: '-',
-        correctAns: '-',
-        reason: '용어를 몰랐다',
-        concept: raw.title || '',
-        nextPoint: [raw.mnemonic ? `[두문자/팁] ${raw.mnemonic}` : '', raw.content || ''].filter(Boolean).join('\n'),
-        repeat: false,
-        memorized: Boolean(raw.memorized)
+        id: resolvedId,
+        date: cleanDate,
+        category: raw.category || raw.subject || raw.과목 || '실기 필답형',
+        round: raw.round || raw.회차 || (fromRepo ? '단골암기15선' : '기존 노트'),
+        num: raw.num || raw.문제번호 || (fromRepo ? `${idx + 1}번` : '-'),
+        myAns: raw.myAns || raw.내가고른답 || '-',
+        correctAns: raw.correctAns || raw.정답번호 || '-',
+        reason: raw.reason || raw.오답원인 || '용어를 몰랐다',
+        concept: titleText,
+        nextPoint: [mnemonicText ? `[두문자/팁] ${mnemonicText}` : '', contentText].filter(Boolean).join('\n'),
+        repeat: Boolean(raw.repeat),
+        memorized: Boolean(raw.memorized),
+        source: raw.source || (fromRepo ? 'repo' : 'local')
       };
     }
 
@@ -2441,6 +2527,11 @@
       ].join('\n');
     }
 
+    function setSyncPill(text, state = '') {
+      repoSyncStatus.textContent = text;
+      repoSyncStatus.className = `sync-pill ${state}`.trim();
+    }
+
     function loadNotes() {
       const raw = localStorage.getItem(NOTES_KEY);
       if (raw === null) {
@@ -2449,7 +2540,7 @@
       } else {
         try {
           const parsed = JSON.parse(raw) || [];
-          notes = parsed.map(normalizeNote);
+          notes = parsed.map((item, idx) => normalizeNote(item, idx, false));
         } catch {
           notes = [];
         }
@@ -2459,6 +2550,90 @@
 
     function saveNotes() {
       localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
+    }
+
+    // 같은 저장소의 단골암기15선.json 자동 불러오기 (기존 내 기록/암기 체크 보존하며 병합)
+    async function autoLoadRepoJson(isManual = false) {
+      const url = `./${encodeURIComponent(REPO_JSON_FILE)}`;
+      try {
+        const res = await fetch(url, { cache: 'no-cache' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const parsed = await res.json();
+        const extracted = extractNotesArray(parsed);
+
+        if (!extracted || extracted.length === 0) {
+          setSyncPill('단골암기15선.json 항목 없음', 'warn');
+          if (isManual) showToast('단골암기15선.json에서 불러올 노트 항목을 찾지 못했습니다.');
+          return;
+        }
+
+        const repoNotes = extracted.map((item, idx) => normalizeNote(item, idx, true));
+        let dismissed = getDismissedRepoIds();
+
+        // 수동 동기화 시 삭제했던 단골암기 항목이 있다면 복원 여부 확인
+        if (isManual && dismissed.size > 0) {
+          const missingDismissed = repoNotes.filter(rn => dismissed.has(rn.id)).length;
+          if (missingDismissed > 0 && confirm(`이전에 삭제한 단골암기15선 항목 ${missingDismissed}건도 다시 불러올까요?`)) {
+            dismissed = new Set();
+            saveDismissedRepoIds(dismissed);
+          }
+        }
+
+        // 실제 저장소 데이터가 있으면 기본 예시 카드(sample-v2-*) 자동 정리
+        const nonSampleNotes = notes.filter(n => !String(n.id).startsWith('sample-v2-'));
+        const hadOnlySamples = nonSampleNotes.length === 0;
+        const existingIds = new Set(nonSampleNotes.map(n => n.id));
+        const existingConcepts = new Set(nonSampleNotes.map(n => `${n.category}::${n.concept}`.trim()));
+
+        const toAdd = [];
+        for (const rn of repoNotes) {
+          if (dismissed.has(rn.id)) continue;
+          const sig = `${rn.category}::${rn.concept}`.trim();
+          if (!existingIds.has(rn.id) && !existingConcepts.has(sig)) {
+            toAdd.push(rn);
+            existingIds.add(rn.id);
+            existingConcepts.add(sig);
+          }
+        }
+
+        if (hadOnlySamples && toAdd.length > 0) {
+          notes = [...toAdd];
+          saveNotes();
+          renderNotes();
+        } else if (toAdd.length > 0) {
+          notes = [...nonSampleNotes, ...toAdd];
+          saveNotes();
+          renderNotes();
+        }
+
+        // 체크리스트가 완전히 비어 있을 때만 JSON 내 체크리스트가 있으면 반영
+        if (parsed && parsed.checklist && typeof parsed.checklist === 'object') {
+          const existingChecklist = JSON.parse(localStorage.getItem(CHECKLIST_KEY) || '{}');
+          const hasAnyChecked = Object.values(existingChecklist).some(Boolean);
+          if (!hasAnyChecked) {
+            localStorage.setItem(CHECKLIST_KEY, JSON.stringify(parsed.checklist));
+            loadProgress();
+          }
+        }
+
+        setSyncPill(`단골암기15선.json 자동 연동 (${repoNotes.length}건)`, 'ok');
+        if (isManual) {
+          showToast(toAdd.length > 0
+            ? `단골암기15선.json에서 ${toAdd.length}건을 추가로 불러왔습니다.`
+            : `이미 단골암기15선.json(${repoNotes.length}건)이 최신 상태로 반영되어 있습니다.`);
+        } else if (toAdd.length > 0) {
+          showToast(`단골암기15선.json ${toAdd.length}건을 자동으로 불러왔습니다.`);
+        }
+      } catch (err) {
+        if (window.location.protocol === 'file:') {
+          setSyncPill('로컬 파일 실행 중 (GitHub Pages에서 자동 연동)', 'warn');
+        } else {
+          setSyncPill('단골암기15선.json 미연동 (수동 불러오기 가능)', 'warn');
+        }
+        if (isManual) {
+          showToast('단골암기15선.json을 불러오지 못했습니다. 파일 이름과 위치를 확인해 주세요.');
+        }
+      }
     }
 
     function resetForm() {
@@ -2501,7 +2676,8 @@
         notes.unshift({
           id: `note-${Date.now()}`,
           ...entry,
-          memorized: false
+          memorized: false,
+          source: 'local'
         });
         showToast('오답노트에 저장했습니다.');
       }
@@ -2534,7 +2710,7 @@
       noteCountText.textContent = `표시 ${filtered.length}개 / 전체 ${notes.length}개 (★ 반복 출제 ${repeatTotal}개 · 복습 필요 ${unmemorizedTotal}개)`;
 
       if (filtered.length === 0) {
-        noteListEl.innerHTML = `<div class="empty-notes">조건에 맞는 오답노트가 없습니다.<br />왼쪽 양식에서 틀린 문제를 기록해 보세요!</div>`;
+        noteListEl.innerHTML = `<div class="empty-notes">조건에 맞는 오답노트가 없습니다.<br />왼쪽 양식에서 틀린 문제를 기록하거나 <strong>단골암기15선 동기화</strong>를 눌러보세요!</div>`;
         return;
       }
 
@@ -2648,6 +2824,12 @@
         conceptInput.focus();
       } else if (e.target.classList.contains('delete-note-btn')) {
         if (confirm('이 오답노트를 삭제할까요?')) {
+          const target = notes.find(n => n.id === id);
+          if (target && target.source === 'repo') {
+            const dismissed = getDismissedRepoIds();
+            dismissed.add(id);
+            saveDismissedRepoIds(dismissed);
+          }
           notes = notes.filter(n => n.id !== id);
           if (editIdInput.value === id) resetForm();
           saveNotes();
@@ -2670,6 +2852,7 @@
     filterReason.addEventListener('change', renderNotes);
     filterStatus.addEventListener('change', renderNotes);
     searchNotes.addEventListener('input', renderNotes);
+    syncRepoBtn.addEventListener('click', () => autoLoadRepoJson(true));
 
     copyAllNotesBtn.addEventListener('click', () => {
       if (!notes.length) {
@@ -2691,6 +2874,7 @@
     });
 
     loadNotes();
+    autoLoadRepoJson(false);
 
     // ===== 5. 전체 데이터 JSON 백업 / 복원 =====
     const exportBtn = document.getElementById('export-btn');
@@ -2722,12 +2906,13 @@
       reader.onload = ev => {
         try {
           const parsed = JSON.parse(ev.target.result);
-          if (parsed.checklist && typeof parsed.checklist === 'object') {
+          if (parsed && parsed.checklist && typeof parsed.checklist === 'object') {
             localStorage.setItem(CHECKLIST_KEY, JSON.stringify(parsed.checklist));
             loadProgress();
           }
-          if (Array.isArray(parsed.notes)) {
-            notes = parsed.notes.map(normalizeNote);
+          const extracted = extractNotesArray(parsed);
+          if (extracted) {
+            notes = extracted.map((item, idx) => normalizeNote(item, idx, false));
             saveNotes();
             renderNotes();
           }
